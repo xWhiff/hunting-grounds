@@ -1,0 +1,33 @@
+let lookback = 14d;
+let iocs = _GetWatchlist('HuntIOCs')
+| extend IOCType = tolower(IOCType), v = tolower(tostring(SearchKey));
+let ip     = iocs | where IOCType == "ip" | project v;
+let sha256 = iocs | where IOCType == "sha256" | project v;
+let md5    = iocs | where IOCType == "md5" | project v;
+let accts  = iocs | where IOCType == "account_name" | project v;
+let doms   = toscalar(iocs | where IOCType == "domain" | summarize make_set(v));
+let urls   = toscalar(iocs | where IOCType in ("url","uri_string") | summarize make_set(v));
+let uas    = toscalar(iocs | where IOCType == "user_agent" | summarize make_set(v));
+union
+ (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
+   | extend rip = tolower(trim_start(@"::ffff:", RemoteIP))
+   | where rip in (ip) | extend Match="ip", Indicator=rip),
+ (SigninLogs | where TimeGenerated > ago(lookback)
+   | where tolower(IPAddress) in (ip) | extend Match="ip", Indicator=IPAddress),
+ (SigninLogs | where TimeGenerated > ago(lookback)
+   | where UserAgent has_any (uas) | extend Match="user_agent", Indicator=UserAgent),
+ (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
+   | where RemoteUrl has_any (doms) or RemoteUrl has_any (urls)
+   | extend Match="domain/url", Indicator=RemoteUrl),
+ (DeviceProcessEvents | where TimeGenerated > ago(lookback)
+   | where tolower(SHA256) in (sha256) or tolower(MD5) in (md5)
+   | extend Match="hash", Indicator=coalesce(SHA256, MD5)),
+ (DeviceFileEvents | where TimeGenerated > ago(lookback)
+   | where tolower(SHA256) in (sha256) or tolower(MD5) in (md5)
+   | extend Match="hash", Indicator=coalesce(SHA256, MD5)),
+ (DeviceLogonEvents | where TimeGenerated > ago(lookback)
+   | where tolower(AccountName) in (accts)
+   | extend Match="account", Indicator=AccountName)
+| project TimeGenerated, Match, Indicator, DeviceName, AccountName, UserPrincipalName
+| summarize Hits=count(), First=min(TimeGenerated), Last=max(TimeGenerated)
+    by Match, Indicator, DeviceName, AccountName, UserPrincipalName
