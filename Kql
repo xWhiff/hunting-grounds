@@ -1,6 +1,7 @@
 let lookback = 14d;
 let iocs = _GetWatchlist('HuntIOCs')
 | extend IOCType = tolower(IOCType), v = tolower(tostring(SearchKey));
+let ctx    = iocs | project MatchedIOC = v, IOCType, Confidence, Source, Notes;
 let ip     = iocs | where IOCType == "ip" | project v;
 let sha256 = iocs | where IOCType == "sha256" | project v;
 let md5    = iocs | where IOCType == "md5" | project v;
@@ -10,24 +11,28 @@ let urls   = toscalar(iocs | where IOCType in ("url","uri_string") | summarize m
 let uas    = toscalar(iocs | where IOCType == "user_agent" | summarize make_set(v));
 union
  (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
-   | extend rip = tolower(trim_start(@"::ffff:", RemoteIP))
-   | where rip in (ip) | extend Match="ip", Indicator=rip),
+   | extend MatchedIOC = tolower(trim_start(@"::ffff:", RemoteIP))
+   | where MatchedIOC in (ip)),
  (SigninLogs | where TimeGenerated > ago(lookback)
-   | where tolower(IPAddress) in (ip) | extend Match="ip", Indicator=IPAddress),
+   | extend MatchedIOC = tolower(IPAddress)
+   | where MatchedIOC in (ip)),
  (SigninLogs | where TimeGenerated > ago(lookback)
-   | where UserAgent has_any (uas) | extend Match="user_agent", Indicator=UserAgent),
+   | where UserAgent has_any (uas)
+   | extend _list = uas
+   | mv-apply MatchedIOC = _list to typeof(string) on (where UserAgent contains MatchedIOC)),
  (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
    | where RemoteUrl has_any (doms) or RemoteUrl has_any (urls)
-   | extend Match="domain/url", Indicator=RemoteUrl),
- (DeviceProcessEvents | where TimeGenerated > ago(lookback)
-   | where tolower(SHA256) in (sha256) or tolower(MD5) in (md5)
-   | extend Match="hash", Indicator=coalesce(SHA256, MD5)),
- (DeviceFileEvents | where TimeGenerated > ago(lookback)
-   | where tolower(SHA256) in (sha256) or tolower(MD5) in (md5)
-   | extend Match="hash", Indicator=coalesce(SHA256, MD5)),
+   | extend _list = array_concat(doms, urls)
+   | mv-apply MatchedIOC = _list to typeof(string) on (where RemoteUrl contains MatchedIOC)),
+ (union DeviceProcessEvents, DeviceFileEvents | where TimeGenerated > ago(lookback)
+   | extend MatchedIOC = tolower(SHA256) | where MatchedIOC in (sha256)),
+ (union DeviceProcessEvents, DeviceFileEvents | where TimeGenerated > ago(lookback)
+   | extend MatchedIOC = tolower(MD5) | where MatchedIOC in (md5)),
  (DeviceLogonEvents | where TimeGenerated > ago(lookback)
-   | where tolower(AccountName) in (accts)
-   | extend Match="account", Indicator=AccountName)
-| project TimeGenerated, Match, Indicator, DeviceName, AccountName, UserPrincipalName
+   | extend MatchedIOC = tolower(AccountName) | where MatchedIOC in (accts))
+| project-away _list
+| lookup kind=leftouter ctx on MatchedIOC
 | summarize Hits=count(), First=min(TimeGenerated), Last=max(TimeGenerated)
-    by Match, Indicator, DeviceName, AccountName, UserPrincipalName
+    by IOCType, MatchedIOC, Confidence, Source, Notes,
+       DeviceName, AccountName, UserPrincipalName
+| order by Confidence desc, Hits desc
