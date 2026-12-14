@@ -1,38 +1,60 @@
-let lookback = 14d;
-let iocs = _GetWatchlist('HuntIOCs')
-| extend IOCType = tolower(IOCType), v = tolower(tostring(SearchKey));
-let ctx    = iocs | project MatchedIOC = v, IOCType, Confidence, Source, Notes;
-let ip     = iocs | where IOCType == "ip" | project v;
-let sha256 = iocs | where IOCType == "sha256" | project v;
-let md5    = iocs | where IOCType == "md5" | project v;
-let accts  = iocs | where IOCType == "account_name" | project v;
-let doms   = toscalar(iocs | where IOCType == "domain" | summarize make_set(v));
-let urls   = toscalar(iocs | where IOCType in ("url","uri_string") | summarize make_set(v));
-let uas    = toscalar(iocs | where IOCType == "user_agent" | summarize make_set(v));
+// ============================================================
+// IP IOC hunt: watchlist IPs vs endpoint + sign-in telemetry
+// Rolls hits up per entity (device/user) and assigns a verdict
+// ============================================================
+
+// How far back to hunt. Raise for retro hunts, keep low for scheduled rules.
+let lookback = 7d;
+
+// Pull IP IOCs from the watchlist with their context.
+// Lowercase so IPv6 (hex) matches regardless of case.
+let ipIOCs = _GetWatchlist('HuntIOCs')
+| where tolower(IOCType) == "ip"
+| project IOC = tolower(tostring(SearchKey)), Confidence, Source, Notes;
+
+// Single-column list for fast "in" filtering.
+let ipList = ipIOCs | project IOC;
+
 union
- (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
-   | extend MatchedIOC = tolower(trim_start(@"::ffff:", RemoteIP))
-   | where MatchedIOC in (ip)),
- (SigninLogs | where TimeGenerated > ago(lookback)
-   | extend MatchedIOC = tolower(IPAddress)
-   | where MatchedIOC in (ip)),
- (SigninLogs | where TimeGenerated > ago(lookback)
-   | where UserAgent has_any (uas)
-   | extend _list = uas
-   | mv-apply MatchedIOC = _list to typeof(string) on (where UserAgent contains MatchedIOC)),
- (DeviceNetworkEvents | where TimeGenerated > ago(lookback)
-   | where RemoteUrl has_any (doms) or RemoteUrl has_any (urls)
-   | extend _list = array_concat(doms, urls)
-   | mv-apply MatchedIOC = _list to typeof(string) on (where RemoteUrl contains MatchedIOC)),
- (union DeviceProcessEvents, DeviceFileEvents | where TimeGenerated > ago(lookback)
-   | extend MatchedIOC = tolower(SHA256) | where MatchedIOC in (sha256)),
- (union DeviceProcessEvents, DeviceFileEvents | where TimeGenerated > ago(lookback)
-   | extend MatchedIOC = tolower(MD5) | where MatchedIOC in (md5)),
- (DeviceLogonEvents | where TimeGenerated > ago(lookback)
-   | extend MatchedIOC = tolower(AccountName) | where MatchedIOC in (accts))
-| project-away _list
-| lookup kind=leftouter ctx on MatchedIOC
-| summarize Hits=count(), First=min(TimeGenerated), Last=max(TimeGenerated)
-    by IOCType, MatchedIOC, Confidence, Source, Notes,
-       DeviceName, AccountName, UserPrincipalName
-| order by Confidence desc, Hits desc
+ // Endpoint network connections (Defender for Endpoint)
+ (DeviceNetworkEvents
+   | where TimeGenerated > ago(lookback)          // time filter first = cheapest
+   // Strip IPv4-mapped IPv6 prefix (::ffff:1.2.3.4 -> 1.2.3.4)
+   | extend IOC = tolower(trim_start(@"::ffff:", RemoteIP))
+   | where IOC in (ipList)
+   | extend Entity = DeviceName, EntityType = "Device"),
+
+ // Entra ID sign-ins from IOC IPs (successful AND failed)
+ (SigninLogs
+   | where TimeGenerated > ago(lookback)
+   | extend IOC = tolower(IPAddress)
+   | where IOC in (ipList)
+   | extend Entity = UserPrincipalName, EntityType = "User")
+
+// Attach watchlist context (Confidence, Source, Notes) to each hit
+| lookup kind=leftouter ipIOCs on IOC
+
+// Convert text confidence to a number so it can be maxed/sorted.
+// Anything not High/Medium (incl. blank) is treated as Low.
+| extend ConfRank = case(Confidence =~ "High", 3, Confidence =~ "Medium", 2, 1)
+
+// One row per entity
+| summarize Hits = count(),                          // raw event count (can be inflated by retries)
+            DistinctIOCs = dcount(IOC),              // how many different bad IPs this entity touched
+            ActiveDays = dcount(bin(TimeGenerated, 1d)), // persistence: days with at least one hit
+            MaxConf = max(ConfRank),                 // highest-confidence IOC hit
+            IOCs = make_set(IOC, 20),                // which IPs (capped at 20)
+            Sources = make_set(Source, 10),          // intel sources involved
+            Notes = make_set(Notes, 10),             // analyst context
+            First = min(TimeGenerated),
+            Last = max(TimeGenerated)
+    by Entity, EntityType
+
+// Triage verdict. Thresholds are starting points, tune after a 30d baseline.
+| extend Verdict = case(
+    MaxConf == 3 or DistinctIOCs >= 2, "Investigate", // high-confidence hit OR multiple bad IPs
+    ActiveDays >= 2 or Hits >= 10,     "Review",      // recurring or noisy, needs a look
+                                       "Low")         // single low/medium hit, likely noise
+
+// Worst first
+| order by MaxConf desc, DistinctIOCs desc, Hits desc
